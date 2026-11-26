@@ -1,0 +1,73 @@
+# TS3 Web
+
+TS3 Web 是一个 TeamSpeak 3 网页客户端。填写服务器地址、端口和昵称，即可加入频道，与使用 TeamSpeak 桌面客户端的成员通话。
+
+## 功能
+
+- **频道与成员**：按层级浏览频道和在线成员，双击频道名切换频道。成员列表显示头像、静音状态和所在频道。
+- **语音控制**：支持麦克风静音、闭麦、调节麦克风增益和耳机音量，也可单独调整某位成员的音量。无发言权限时，底栏会显示提示。
+- **音频设置**：可切换输入和输出设备，并按需启用 RNNoise 降噪。
+- **文字聊天**：支持服务器聊天、频道聊天和私聊。切换频道后自动打开对应的频道聊天，私聊未读按联系人标记。
+- **戳一戳与提示音**：可向成员发送带留言的戳一戳。收到戳一戳、加入或离开语音、切换频道时有相应提示音。
+- **服务器信息**：显示服务器图标、横幅、欢迎消息和服务器通知。
+- **移动端布局**：手机上可在频道列表和聊天之间切换，底部保留语音控制。
+- **屏幕共享入口**：点击底栏按钮并确认后，在新标签页打开 [Piik](https://demo.piik.tv/)。
+
+## 界面截图
+
+### 连接页面
+
+![连接页面](screenshots/connect.png)
+
+### 桌面端频道页
+
+![桌面端频道页](screenshots/desktop.png)
+
+### 移动端频道页
+
+<img src="screenshots/mobile.png" alt="移动端频道页" width="390">
+
+## 技术栈
+
+| 模块 | 技术 |
+| --- | --- |
+| 前端 | Vue 3、TypeScript、Vite、Pinia |
+| 网关 | Node.js、Express、WebSocket |
+| TeamSpeak 连接 | [@honeybbq/teamspeak](https://github.com/honeybbq/teamspeak-js) |
+| 音频 | Web Audio API、AudioWorklet、Opus |
+
+## 本地运行
+
+安装 Node.js 22.12 或更新版本及 pnpm 11。进入源码根目录后执行：
+
+~~~bash
+pnpm install --frozen-lockfile
+pnpm start
+~~~
+
+启动命令会构建前端并启动网页服务。打开 [http://127.0.0.1:3050](http://127.0.0.1:3050)，填写 TeamSpeak 服务器的 IP 或域名、语音端口和昵称，点击「加入语音」并允许使用麦克风。语音端口默认为 `9987`，按目标服务器的实际配置填写即可。
+
+终端需保持运行。可访问 [健康检查](http://127.0.0.1:3050/api/health) 确认服务是否响应，按 `Ctrl+C` 停止服务。
+
+## 部署
+
+以下示例将 TS3 Web 和 Nginx 部署在同一台机器上。
+
+1. 在服务器的源码根目录执行上面的安装和启动命令。确认 `http://127.0.0.1:3050/api/health` 返回 `ok: true`。长期运行可将启动命令交给系统服务或进程管理器托管。
+2. 将域名解析到部署机器并配置 HTTPS 证书。浏览器通过 HTTPS 访问时才能在远程页面上使用麦克风。
+3. 将下列配置加入 Nginx 对应该域名的 HTTPS `server` 块。此配置会将网页、API 和 WebSocket 一并转发到本机服务。
+
+   ~~~nginx
+   location / {
+       proxy_pass http://127.0.0.1:3050;
+       proxy_http_version 1.1;
+       proxy_set_header Host $host;
+       proxy_set_header Upgrade $http_upgrade;
+       proxy_set_header Connection "upgrade";
+       proxy_read_timeout 3600s;
+   }
+   ~~~
+
+4. 执行 `nginx -t` 检查配置，再重新加载 Nginx。通过域名打开网页，加入一个频道并确认可以收发语音。
+
+如果使用 1Panel 配置反向代理，上游填 `http://127.0.0.1:3050`，并保留 WebSocket 升级请求头。页面正常但无法加入频道时，检查代理是否转发了 `/ws`，以及部署机器能否通过 UDP 访问目标 TeamSpeak 的语音端口。

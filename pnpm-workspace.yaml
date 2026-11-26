@@ -1,0 +1,7 @@
+packages:
+  - server
+  - web
+
+allowBuilds:
+  "@discordjs/opus": true
+  esbuild: true

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1220" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>TeamSpeak Web</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+    <script>
+      // 浏览器或代理缓存的旧 index.html 可能引用
+      // 新镜像已移除的静态资源，导致页面空白。
+      // 此时显示加载失败提示。
+      window.__ts3webBooted = false;
+      setTimeout(function () {
+        if (window.__ts3webBooted) return;
+        var app = document.getElementById("app");
+        if (app && app.children.length > 0) return;
+        var box = document.createElement("div");
+        box.style.cssText = [
+          "position:fixed",
+          "inset:0",
+          "display:flex",
+          "align-items:center",
+          "justify-content:center",
+          "padding:24px",
+          "font:14px/1.8 system-ui,-apple-system,'Segoe UI',sans-serif",
+          "color:#cfdcea",
+          "background:#0b1220",
+          "text-align:center",
+        ].join(";");
+        box.innerHTML =
+          '<div><div style="font-size:16px;font-weight:600;margin-bottom:8px">页面资源加载失败</div>' +
+          "浏览器或反向代理可能缓存了旧版本页面。<br>请按 <b>Ctrl+Shift+R</b>（手机端清理缓存）强制刷新后重试。<br>" +
+          '<span style="color:#7f95ac;font-size:12px">若仍然空白，请确认反向代理把 /assets 与 /api 都转发到了容器。</span></div>';
+        document.body.appendChild(box);
+      }, 6000);
+    </script>
+  </body>
+</html>

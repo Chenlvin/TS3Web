@@ -1,0 +1,27 @@
+{
+  "name": "ts3web",
+  "private": true,
+  "version": "1.7.0",
+  "type": "module",
+  "description": "TeamSpeak 3 web voice client: Vue 3 frontend plus a Node voice gateway",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@11.28.5",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev:server": "pnpm --filter @ts3web/server dev",
+    "dev:web": "pnpm --filter @ts3web/web dev",
+    "build": "pnpm --filter @ts3web/web build",
+    "start": "pnpm build && pnpm --filter @ts3web/server start",
+    "typecheck": "pnpm --filter @ts3web/server typecheck && pnpm --filter @ts3web/web typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "puppeteer-core": "^25.18.1",
+    "typescript": "^5.7.0"
+  }
+}
