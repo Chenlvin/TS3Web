@@ -29,6 +29,25 @@ const version = pkg.version;
       <div v-if="store.toast" class="toast">{{ store.toast }}</div>
     </Transition>
 
+    <Teleport to="body">
+      <div v-if="store.microphonePermissionNotice" class="poke-overlay">
+        <section class="poke-dialog" role="alertdialog" aria-modal="true" aria-labelledby="microphone-title" aria-describedby="microphone-message">
+          <h2 id="microphone-title">需要麦克风权限</h2>
+          <p id="microphone-message" class="poke-message">{{ store.microphonePermissionNotice }}</p>
+          <button type="button" class="btn btn-primary poke-close" @click="store.microphonePermissionNotice = null">关闭</button>
+        </section>
+      </div>
+      <div v-else-if="store.pokes.length" class="poke-overlay">
+        <section class="poke-dialog" role="alertdialog" aria-modal="true" aria-labelledby="poke-title" aria-describedby="poke-message">
+          <h2 id="poke-title">收到戳一戳</h2>
+          <p><strong>{{ store.pokes[0]?.from }}</strong> 戳了你一下</p>
+          <p id="poke-message" class="poke-message">{{ store.pokes[0]?.message }}</p>
+          <p v-if="store.pokes.length > 1" class="poke-pending">还有 {{ store.pokes.length - 1 }} 条戳一戳</p>
+          <button type="button" class="btn btn-primary poke-close" @click="store.pokes.shift()">关闭</button>
+        </section>
+      </div>
+    </Teleport>
+
     <DragValueBubble />
   </div>
 </template>
@@ -73,4 +92,30 @@ const version = pkg.version;
   font-variant-numeric: tabular-nums;
   color: var(--muted-3);
 }
+
+.poke-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.poke-dialog {
+  width: min(420px, 100%);
+  padding: 24px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+}
+
+.poke-dialog h2 { margin: 0 0 16px; font-size: 20px; }
+.poke-dialog p { margin: 0 0 14px; overflow-wrap: anywhere; }
+.poke-message { white-space: pre-wrap; color: var(--muted-2); }
+.poke-pending { font-size: 12px; color: var(--muted-2); }
+.poke-close { display: block; min-width: 76px; margin-left: auto; }
 </style>

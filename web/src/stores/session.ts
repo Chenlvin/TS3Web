@@ -13,7 +13,7 @@ import {
   type ServerMessage,
   type ServerPresentation,
 } from "../../../shared/protocol";
-import { MicrophoneCapture } from "../voice/microphone";
+import { MicrophoneCapture, MicrophonePermissionError } from "../voice/microphone";
 import { PlaybackEngine } from "../voice/playback";
 import { diagnostics } from "../diagnostics";
 import { formatServerMessage } from "../teamspeak-text";
@@ -83,6 +83,8 @@ export const useSessionStore = defineStore("session", () => {
   const status = ref<Status>("idle");
   const error = ref<string | null>(null);
   const toast = ref<string | null>(null);
+  const pokes = ref<{ from: string; message: string }[]>([]);
+  const microphonePermissionNotice = ref<string | null>(null);
 
   const serverName = ref("");
   const connectionId = ref("");
@@ -314,8 +316,8 @@ export const useSessionStore = defineStore("session", () => {
         if (present.has(id) || id === selfId.value) continue;
         if (channelId === selfChannel) left = true;
       }
-      if (entered) playMemberJoin(masterVolume.value * 0.7);
-      if (left) playMemberLeave(masterVolume.value * 0.7);
+      if (entered) playMemberJoin(masterVolume.value);
+      if (left) playMemberLeave(masterVolume.value);
     }
 
     // 收到新目录才确认切换成功，
@@ -465,7 +467,7 @@ export const useSessionStore = defineStore("session", () => {
         return;
       case "poked":
         if (!deafened.value) playPoke(masterVolume.value);
-        showToast(`「${message.from}」戳了你一下：${message.message}`);
+        pokes.value.push({ from: message.from, message: message.message });
         return;
       case "error":
         if (message.fatal) {
@@ -564,7 +566,7 @@ export const useSessionStore = defineStore("session", () => {
 
   async function startMicrophone(): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
-      showToast("当前环境无法使用麦克风：请通过 HTTPS 或 localhost 访问");
+      microphonePermissionNotice.value = "当前页面无法请求麦克风权限，请通过 HTTPS 或 localhost 访问后重新加入。";
       return;
     }
     const generation = ++audioGeneration;
@@ -607,7 +609,9 @@ export const useSessionStore = defineStore("session", () => {
       microphone = capture;
       capture.setMuted(micMuted.value || deafened.value);
     } catch (failure) {
-      showToast(failure instanceof Error ? failure.message : String(failure));
+      if (generation !== audioGeneration) return;
+      if (failure instanceof MicrophonePermissionError) microphonePermissionNotice.value = failure.message;
+      else showToast(failure instanceof Error ? failure.message : String(failure));
     }
   }
 
@@ -828,6 +832,8 @@ export const useSessionStore = defineStore("session", () => {
     status,
     error,
     toast,
+    pokes,
+    microphonePermissionNotice,
     serverName,
     connectionId,
     serverPresentation,

@@ -31,6 +31,8 @@ function loadRnnoiseBinary(): Promise<ArrayBuffer> {
 
 export type DenoiseStatus = "rnnoise" | "fallback";
 
+export class MicrophonePermissionError extends Error {}
+
 export interface MicrophoneOptions {
   deviceId?: string;
   /** 输入增益为 0 至 2，1 为原始音量。 */
@@ -103,7 +105,7 @@ export class MicrophoneCapture {
     } catch (error) {
       const name = error instanceof DOMException ? error.name : "Error";
       if (name === "NotAllowedError" || name === "SecurityError") {
-        throw new Error("麦克风权限被拒绝，请在浏览器地址栏中允许麦克风后重试");
+        throw new MicrophonePermissionError("请在浏览器地址栏的站点设置中允许使用麦克风，然后重新加入频道。");
       }
       if (name === "NotFoundError" || name === "OverconstrainedError") {
         throw new Error("找不到可用的麦克风设备");

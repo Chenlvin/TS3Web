@@ -9,6 +9,9 @@ interface MemberOutput {
   gain: GainNode;
   nextTime: number;
   lastAt: number;
+  sources: Set<AudioBufferSourceNode>;
+  lead: number;
+  stableFrames: number;
 }
 
 const START_LEAD_SECONDS = 0.04;
@@ -49,6 +52,9 @@ export class PlaybackEngine {
   setDeafened(deafened: boolean): void {
     this.#deafened = deafened;
     this.#master.gain.value = deafened ? 0 : this.#masterVolume;
+    if (deafened) {
+      for (const member of this.#members.values()) this.#clearPending(member);
+    }
   }
 
   setMemberVolume(clientId: number, volume: number): void {
@@ -73,15 +79,23 @@ export class PlaybackEngine {
     source.buffer = buffer;
     source.connect(member.gain);
 
-    const planned = Math.max(member.nextTime, now + START_LEAD_SECONDS);
-    if (planned - now > MAX_BACKLOG_SECONDS) {
-      member.nextTime = now + START_LEAD_SECONDS;
+    if (member.nextTime - now > MAX_BACKLOG_SECONDS) {
+      this.#clearPending(member);
     }
-    const start = Math.max(member.nextTime, now + START_LEAD_SECONDS);
+    if (member.nextTime > 0 && member.nextTime < now) {
+      member.lead = Math.min(0.2, member.lead + 0.02);
+      member.stableFrames = 0;
+    } else if (member.nextTime > now && ++member.stableFrames >= 250) {
+      member.lead = Math.max(START_LEAD_SECONDS, member.lead - 0.01);
+      member.stableFrames = 0;
+    }
+    const start = member.nextTime > now ? member.nextTime : now + member.lead;
+    member.sources.add(source);
     source.start(start);
     member.nextTime = start + buffer.duration;
 
     source.onended = () => {
+      member.sources.delete(source);
       source.disconnect();
     };
 
@@ -91,6 +105,7 @@ export class PlaybackEngine {
   removeMember(clientId: number): void {
     const member = this.#members.get(clientId);
     if (!member) return;
+    this.#clearPending(member);
     member.gain.disconnect();
     this.#members.delete(clientId);
   }
@@ -107,9 +122,20 @@ export class PlaybackEngine {
     const gain = this.context.createGain();
     gain.gain.value = 1;
     gain.connect(this.#master);
-    const member: MemberOutput = { gain, nextTime: 0, lastAt: Date.now() };
+    const member: MemberOutput = { gain, nextTime: 0, lastAt: Date.now(), sources: new Set(), lead: START_LEAD_SECONDS, stableFrames: 0 };
     this.#members.set(clientId, member);
     return member;
+  }
+
+  #clearPending(member: MemberOutput): void {
+    for (const source of member.sources) {
+      source.onended = null;
+      source.stop();
+      source.disconnect();
+    }
+    member.sources.clear();
+    member.nextTime = 0;
+    member.stableFrames = 0;
   }
 
   #prune(now: number): void {

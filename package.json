@@ -1,7 +1,7 @@
 {
   "name": "ts3web",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.8.0",
   "type": "module",
   "description": "TeamSpeak 3 web voice client: Vue 3 frontend plus a Node voice gateway",
   "engines": {

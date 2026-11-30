@@ -42,7 +42,7 @@ export function primeSfx(): void {
   if (ctx && ctx.state === "suspended") void ctx.resume().catch(() => undefined);
 }
 
-function play(notes: Note[], volume: number): void {
+function play(notes: Note[], volume: number, strength = 1): void {
   const ctx = ensureContext();
   if (!ctx) return;
   const level = Math.max(0, Math.min(1, volume));
@@ -56,7 +56,7 @@ function play(notes: Note[], volume: number): void {
     oscillator.type = note.type ?? "sine";
     oscillator.frequency.setValueAtTime(note.freq, start + note.at);
 
-    const peak = 0.085 * level;
+    const peak = 0.085 * level * strength;
     const begin = start + note.at;
     gain.gain.setValueAtTime(0.0001, begin);
     // 短暂淡入淡出可避免爆音。
@@ -78,10 +78,10 @@ function play(notes: Note[], volume: number): void {
 export function playChannelSwitch(volume = 1): void {
   play(
     [
-      { freq: 660, at: 0, duration: 0.09 },
-      { freq: 990, at: 0.085, duration: 0.12 },
+      { freq: 660, at: 0, duration: 0.13, type: "triangle" },
+      { freq: 990, at: 0.12, duration: 0.18, type: "triangle" },
     ],
-    volume,
+    volume, 1.5,
   );
 }
 
@@ -141,10 +141,10 @@ export function playMessage(volume = 1): void {
 export function playMemberJoin(volume = 1): void {
   play(
     [
-      { freq: 740, at: 0, duration: 0.07 },
-      { freq: 988, at: 0.06, duration: 0.09 },
+      { freq: 740, at: 0, duration: 0.12, type: "triangle" },
+      { freq: 988, at: 0.11, duration: 0.16, type: "triangle" },
     ],
-    volume,
+    volume, 1.5,
   );
 }
 
@@ -152,9 +152,9 @@ export function playMemberJoin(volume = 1): void {
 export function playMemberLeave(volume = 1): void {
   play(
     [
-      { freq: 659, at: 0, duration: 0.07 },
-      { freq: 494, at: 0.06, duration: 0.09 },
+      { freq: 659, at: 0, duration: 0.12, type: "triangle" },
+      { freq: 494, at: 0.11, duration: 0.16, type: "triangle" },
     ],
-    volume,
+    volume, 1.5,
   );
 }
