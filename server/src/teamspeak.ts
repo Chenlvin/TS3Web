@@ -1,3 +1,4 @@
+import { VoiceSender } from "./voice-sender";
 /**
  * 网关使用的单个 TeamSpeak 3 连接封装。
  *
@@ -108,6 +109,9 @@ export class TsConnection {
   #callbacks: TsCallbacks;
   #identity: Identity;
   #connected = false;
+  #voiceSender = new VoiceSender(frame => {
+    if (this.#connected) this.#client.sendVoice(frame, Codec.OpusVoice);
+  });
   #closing = false;
   /** 服务器在加入和权限变化时推送的有效 i_client_talk_power。 */
   #talkPowerFromServer: number | undefined;
@@ -341,6 +345,7 @@ export class TsConnection {
 
     client.on("disconnected", (event) => {
       if (this.#closing) return;
+      this.#voiceSender.clear();
       this.#connected = false;
       this.#callbacks.onDisconnected(event.error?.message ?? "与 TeamSpeak 服务器的连接已断开");
     });
@@ -407,6 +412,7 @@ export class TsConnection {
     // 频道可能覆盖权限，切换后服务器会重新推送，
     // 因此先清除旧的权限结果。
     this.#talkPowerFromServer = undefined;
+    this.#voiceSender.clear();
     await moveClient(
       this.#client,
       asClientID(this.selfId),
@@ -417,11 +423,13 @@ export class TsConnection {
 
   async setInputMuted(muted: boolean): Promise<void> {
     if (!this.#connected) return;
+    if (muted) this.#voiceSender.clear();
     await updateClient(this.#client, { isInputMuted: muted });
   }
 
   async setOutputMuted(muted: boolean): Promise<void> {
     if (!this.#connected) return;
+    if (muted) this.#voiceSender.clear();
     await updateClient(this.#client, { isOutputMuted: muted });
   }
 
@@ -444,10 +452,11 @@ export class TsConnection {
   /** 向服务器发送一帧已编码的 Opus 音频。 */
   sendOpus(frame: Uint8Array): void {
     if (!this.#connected) return;
-    this.#client.sendVoice(frame, Codec.OpusVoice);
+    this.#voiceSender.push(frame);
   }
 
   async disconnect(): Promise<void> {
+    this.#voiceSender.clear();
     this.#closing = true;
     this.#connected = false;
     try {

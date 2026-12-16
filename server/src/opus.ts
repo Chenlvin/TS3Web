@@ -13,9 +13,28 @@ const require = createRequire(import.meta.url);
 
 const SAMPLE_RATE = 48_000;
 const CHANNELS = 1;
-const BITRATE = 32_000;
-/** 每个 Opus 包最长 120 毫秒，48 kHz 下为 5760 个样本。 */
-const MAX_FRAME_SAMPLES = 5760;
+const BITRATE = 48_000;
+/** OpusScript 的输出内存最多容纳 60 毫秒，解码前检查包时长。 */
+const MAX_FRAME_SAMPLES = 2880;
+
+function packetSamples(frame: Uint8Array): number {
+  if (frame.length === 0 || frame.length > 3828) return 0;
+  const toc = frame[0]!;
+  const samples = (toc & 128) ? 120 << ((toc >> 3) & 3)
+    : (toc & 96) === 96 ? ((toc & 8) ? 960 : 480)
+    : ((toc >> 3) & 3) === 3 ? 2880 : 480 << ((toc >> 3) & 3);
+  const code = toc & 3;
+  const count = code === 0 ? 1 : code === 3 ? (frame[1] ?? 0) & 63 : 2;
+  return samples * count;
+}
+
+function release(native: { delete?(): void } | null, script: { delete(): void } | null): void {
+  try { native?.delete?.(); } catch (error) { console.warn("[ts3web] 原生 Opus 资源释放失败", error); }
+  try { script?.delete(); } catch (error) {
+    if (error instanceof Error && error.name === "RuntimeError") throw error;
+    console.warn("[ts3web] OpusScript 资源释放失败", error);
+  }
+}
 
 interface NativeEncoder {
   encode(pcm: Buffer): Buffer;
@@ -104,6 +123,7 @@ export class OpusEncoder {
   }
 
   encode(pcm: Int16Array): Buffer {
+    if (![120, 240, 480, 960, 1920, 2880].includes(pcm.length)) throw new Error("不支持的 Opus 帧长");
     const input = bufferFromInt16(pcm);
     if (this.#native) return this.#native.encode(input);
     if (this.#script) return this.#script.encode(input, pcm.length);
@@ -137,6 +157,8 @@ export class OpusDecoder {
   }
 
   decode(frame: Uint8Array): Int16Array | null {
+    const samples = packetSamples(frame);
+    if (!samples || samples > MAX_FRAME_SAMPLES) return null;
     const input = Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
     const decoded = this.#native ? this.#native.decode(input) : this.#script?.decode(input);
     if (!decoded || decoded.byteLength === 0) return null;

@@ -87,6 +87,7 @@ export interface ChatLine {
 
 /** 客户端发往网关的消息。 */
 export type ClientMessage =
+  | { t: "rtcOffer"; sdp: string }
   | {
       t: "join";
       nickname: string;
@@ -104,6 +105,8 @@ export type ClientMessage =
 
 /** 网关发往客户端的消息。 */
 export type ServerMessage =
+  | { t: "rtcAnswer"; sdp: string }
+  | { t: "rtcError"; message: string }
   | { t: "hello"; connectionId: string; protocol: number }
   | {
       t: "state";

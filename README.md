@@ -10,6 +10,7 @@ TS3 Web 是一个 TeamSpeak 3 网页客户端。填写服务器地址、端口�
 - **文字聊天**：支持服务器聊天、频道聊天和私聊。切换频道后自动打开对应的频道聊天，私聊未读按联系人标记。
 - **戳一戳与提示音**：可向成员发送带留言的戳一戳。收到戳一戳、加入或离开语音、切换频道时有相应提示音。
 - **服务器信息**：显示服务器图标、横幅、欢迎消息和服务器通知。
+- **自动重连**：异常断连时保留频道页面并自动重试，恢复后尝试返回原频道。手动离开或关闭页面会停止重连。
 - **移动端布局**：手机上可在频道列表和聊天之间切换，底部保留语音控制。
 - **屏幕共享入口**：点击底栏按钮并确认后，在新标签页打开 [Piik](https://demo.piik.tv/)。
 
@@ -32,9 +33,9 @@ TS3 Web 是一个 TeamSpeak 3 网页客户端。填写服务器地址、端口�
 | 模块 | 技术 |
 | --- | --- |
 | 前端 | Vue 3、TypeScript、Vite、Pinia |
-| 网关 | Node.js、Express、WebSocket |
+| 网关 | Node.js、Express、WebSocket、werift |
 | TeamSpeak 连接 | [@honeybbq/teamspeak](https://github.com/honeybbq/teamspeak-js) |
-| 音频 | Web Audio API、AudioWorklet、Opus |
+| 音频 | WebRTC／RTP、Web Audio API、AudioWorklet、Opus |
 
 ## 本地运行
 
@@ -70,4 +71,24 @@ pnpm start
 
 4. 执行 `nginx -t` 检查配置，再重新加载 Nginx。通过域名打开网页，加入一个频道并确认可以收发语音。
 
-如果使用 1Panel 配置反向代理，上游填 `http://127.0.0.1:3050`，并保留 WebSocket 升级请求头。页面正常但无法加入频道时，检查代理是否转发了 `/ws`，以及部署机器能否通过 UDP 访问目标 TeamSpeak 的语音端口。
+反向代理上游填 `http://127.0.0.1:3050`，并保留 WebSocket 升级请求头。页面正常但无法加入频道时，检查代理是否转发了 `/ws`，以及部署机器能否通过 UDP 访问目标 TeamSpeak 的语音端口。
+
+
+### WebRTC 语音上行
+
+浏览器优先通过 WebRTC 发送麦克风音轨，连接失败时使用 WebSocket 兼容路径。服务器需开放 UDP 40000–40099，Docker 容器需将这段 UDP 端口按原端口映射。云服务器位于 NAT 后时，将环境变量 WEBRTC_PUBLIC_IP 设为服务器公网 IPv4 地址。HTTP 反向代理继续使用原来的网页端口。
+
+### 使用离线 Docker 镜像
+
+从 Release 下载 linux/amd64 镜像后执行以下命令，将示例公网地址替换为实际服务器地址。
+
+~~~bash
+docker load -i ts3web-v2.0.0-docker-image-linux-amd64.tar.gz
+docker run -d --name ts3web --restart unless-stopped \
+  -p 127.0.0.1:3050:3050 \
+  -p 40000-40099:40000-40099/udp \
+  -e WEBRTC_PUBLIC_IP=203.0.113.10 \
+  ts3web:2.0.0
+~~~
+
+将 HTTPS 反向代理指向本机 3050 端口。服务器防火墙和云安全组同时放行 UDP 40000–40099。每次更新镜像后重新创建容器，浏览器刷新页面以加载新前端。

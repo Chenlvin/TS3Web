@@ -7,6 +7,7 @@ import { sfxStats } from "./voice/sfx";
 export type DenoiseMode = "unknown" | "off" | "rnnoise" | "fallback";
 
 export const diagnostics = {
+  rtp: async () => ({ state: "closed" as string, packets: 0 }),
   sfx: sfxStats,
   denoise: "unknown" as DenoiseMode,
   /** 采集节点最近上报的 RMS 电平。 */

@@ -1,20 +1,36 @@
 /**
  * 麦克风采集 48 kHz 单声道 PCM，每帧 20 毫秒。
  * AudioWorklet 在音频线程缓冲样本，
- * 主线程只组装固定长度的帧。
+ * 每 20 毫秒向网络线程移交一个完整帧。
  */
 import { loadRnnoise, RnnoiseWorkletNode } from "@sapphi-red/web-noise-suppressor";
 import rnnoiseSimdWasmUrl from "@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url";
 import rnnoiseWasmUrl from "@sapphi-red/web-noise-suppressor/rnnoise.wasm?url";
 import rnnoiseWorkletUrl from "@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url";
-import { FRAME_SAMPLES, toInt16 } from "../../../shared/protocol";
+import { FRAME_SAMPLES } from "../../../shared/protocol";
 
 const WORKLET_SOURCE = `
 class CaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.frame = new Float32Array(${FRAME_SAMPLES});
+    this.used = 0;
+    this.port.onmessage = ({ data }) => { this.output = data.port; this.used = 0; };
+  }
   process(inputs) {
-    const input = inputs[0];
-    if (input && input[0] && input[0].length > 0) {
-      this.port.postMessage(input[0].slice(0));
+    const input = inputs[0]?.[0];
+    if (!input || !this.output) return true;
+    let offset = 0;
+    while (offset < input.length) {
+      const count = Math.min(input.length - offset, this.frame.length - this.used);
+      this.frame.set(input.subarray(offset, offset + count), this.used);
+      offset += count;
+      this.used += count;
+      if (this.used === this.frame.length) {
+        this.output.postMessage({ frame: this.frame }, [this.frame.buffer]);
+        this.frame = new Float32Array(${FRAME_SAMPLES});
+        this.used = 0;
+      }
     }
     return true;
   }
@@ -39,8 +55,6 @@ export interface MicrophoneOptions {
   gain?: number;
   /** 在采集节点前运行 RNNoise，失败则使用浏览器自带降噪。 */
   denoise?: boolean;
-  onFrame: (pcm: Int16Array) => void;
-  onLevel?: (level: number) => void;
   onDenoiseStatus?: (status: DenoiseStatus) => void;
 }
 
@@ -52,14 +66,9 @@ export class MicrophoneCapture {
   #gain: GainNode;
   #node: AudioWorkletNode;
   #workletUrl: string;
-  #pending = new Float32Array(FRAME_SAMPLES);
-  #filled = 0;
   #closed = false;
-  #muted = false;
-  #voiceHold = 0;
-  #preRoll: Int16Array[] = [];
-  #onFrame: (pcm: Int16Array) => void;
-  #onLevel?: (level: number) => void;
+  #destination: MediaStreamAudioDestinationNode;
+  get mediaStream(): MediaStream { return this.#destination.stream; }
   readonly deviceId: string;
 
   private constructor(
@@ -78,12 +87,13 @@ export class MicrophoneCapture {
     this.#source = source;
     this.#denoise = denoise;
     this.#gain = gain;
+    this.#destination = context.createMediaStreamDestination();
+    this.#destination.channelCount = 1;
+    gain.connect(this.#destination);
     this.#node = node;
     this.#workletUrl = workletUrl;
     this.deviceId = deviceId;
-    this.#onFrame = options.onFrame;
-    this.#onLevel = options.onLevel;
-    this.#node.port.onmessage = (event: MessageEvent<Float32Array>) => this.#onBlock(event.data);
+
   }
 
   static async start(options: MicrophoneOptions): Promise<MicrophoneCapture> {
@@ -176,10 +186,10 @@ export class MicrophoneCapture {
     return this.#context.state;
   }
 
-  setMuted(muted: boolean): void {
-    this.#muted = muted;
-    this.#voiceHold = 0;
-    this.#preRoll = [];
+  connectTransport(): MessagePort {
+    const channel = new MessageChannel();
+    this.#node.port.postMessage({ port: channel.port1 }, [channel.port1]);
+    return channel.port2;
   }
 
   /** 在采集时调整增益，1 为原始音量，0 为静音。 */
@@ -196,6 +206,8 @@ export class MicrophoneCapture {
   async stop(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#destination.disconnect();
+    this.#destination.stream.getTracks().forEach(track => track.stop());
     this.#node.port.onmessage = null;
     try {
       this.#source.disconnect();
@@ -230,45 +242,6 @@ export class MicrophoneCapture {
     await this.#context.close().catch(() => undefined);
   }
 
-  #onBlock(block: Float32Array): void {
-    if (this.#closed) return;
-    let offset = 0;
-    while (offset < block.length) {
-      const room = FRAME_SAMPLES - this.#filled;
-      const take = Math.min(room, block.length - offset);
-      this.#pending.set(block.subarray(offset, offset + take), this.#filled);
-      this.#filled += take;
-      offset += take;
-      if (this.#filled < FRAME_SAMPLES) continue;
-
-      const frame = this.#pending.slice(0);
-      this.#filled = 0;
-      let energy = 0;
-      for (const sample of frame) energy += sample * sample;
-      const level = Math.sqrt(energy / frame.length);
-      this.#onLevel?.(this.#muted ? 0 : level);
-      if (!this.#muted && this.#context.state === "running") {
-        const pcm = toInt16(frame);
-        // 保留 100 毫秒前缓冲和 300 毫秒尾音，避免截断语音。
-        if (level >= 0.003) {
-          if (this.#voiceHold === 0) {
-            for (const previous of this.#preRoll) this.#onFrame(previous);
-            this.#preRoll = [];
-          }
-          this.#voiceHold = 15;
-        } else if (this.#voiceHold > 0) {
-          this.#voiceHold -= 1;
-          this.#onFrame(pcm);
-          continue;
-        } else {
-          this.#preRoll.push(pcm);
-          if (this.#preRoll.length > 5) this.#preRoll.shift();
-          continue;
-        }
-        this.#onFrame(pcm);
-      }
-    }
-  }
 }
 
 function createContext(): AudioContext {

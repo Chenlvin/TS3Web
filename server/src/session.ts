@@ -1,3 +1,4 @@
+import { RtpUplink } from "./rtp-uplink";
 /**
  * 每个浏览器会话包含一个 WebSocket、独立的 TeamSpeak 客户端
  * 及连接两端的音频转换逻辑。
@@ -20,14 +21,13 @@ import {
   type MemberInfo,
   type ServerMessage,
 } from "../../shared/protocol";
-import { OpusDecoder, OpusEncoder } from "./opus";
+import { AudioCodecWorker } from "./audio-codec-worker";
 import { config } from "./config";
 import { TsConnection, describeError, type TsOptions } from "./teamspeak";
 
 /** 最后一帧到达后，发言标记继续显示的时长。 */
 const SPEAKING_HOLD_MS = 400;
 const DIRECTORY_DEBOUNCE_MS = 120;
-const DECODER_IDLE_MS = 30_000;
 /** 客户端处理不过来时停止排队发送下行音频。 */
 const MAX_DOWNLINK_BUFFERED_BYTES = 48_000;
 /** 头像和服务器图标很少变化，按会话短暂缓存。 */
@@ -36,16 +36,16 @@ const MAX_CACHED_AVATARS = 64;
 /** 连续点击麦克风时合并 clientupdate，避免触发 TS3 限流。 */
 const MUTE_COMMAND_DEBOUNCE_MS = 300;
 
-type DecoderEntry = { decoder: OpusDecoder; lastUsed: number };
 type MediaEntry = { bytes: Uint8Array | undefined; at: number };
 
 export class VoiceSession {
   readonly id = randomUUID();
   readonly remoteAddress: string;
   #ws: WebSocket;
+  #rtp?: RtpUplink;
+  #rtpNegotiating = false;
   #ts: TsConnection | null = null;
-  #encoder: OpusEncoder | null = null;
-  #decoders = new Map<number, DecoderEntry>();
+  #codecs: AudioCodecWorker | null = null;
   #avatarPending = new Map<string, Promise<Uint8Array | undefined>>();
   #avatarCache = new Map<string, MediaEntry>();
   #iconCache = new Map<number, MediaEntry>();
@@ -53,7 +53,6 @@ export class VoiceSession {
   #lastSpeaking: number[] = [];
   #directoryTimer: NodeJS.Timeout | null = null;
   #speakingTimer: NodeJS.Timeout | null = null;
-  #housekeepingTimer: NodeJS.Timeout | null = null;
   #permissionTimer: NodeJS.Timeout | null = null;
   #muteTimers = new Map<"input" | "output", NodeJS.Timeout>();
   #joinTimer: NodeJS.Timeout | null = null;
@@ -84,6 +83,17 @@ export class VoiceSession {
       return;
     }
     switch (message.t) {
+      case "rtcOffer":
+        if (!this.#joined || this.#rtpNegotiating || typeof message.sdp !== "string" || message.sdp.length > 65536) return;
+        this.#rtpNegotiating = true;
+        this.#rtp?.close();
+        try {
+          this.#rtp = new RtpUplink(data => { if (this.#audioAllowed()) this.#ts?.sendOpus(data); });
+          const sdp = await this.#rtp.answer(message.sdp);
+          if (!this.#closed) this.#send({t:"rtcAnswer",sdp});
+        } catch { this.#rtp?.close(); this.#rtp = undefined; this.#send({t:"rtcError",message:"WebRTC 连接失败，使用兼容语音"}); }
+        finally { this.#rtpNegotiating = false; }
+        return;
       case "join":
         await this.#join(message);
         return;
@@ -139,13 +149,22 @@ export class VoiceSession {
   }
 
   handleBinary(data: Uint8Array): void {
-    if (!this.#ts || !this.#audioAllowed()) return;
+    if (!this.#ts || !this.#audioAllowed() || this.#rtp?.peer.connectionState === "connected") return;
+    if (data.length > 8 && data[0] === 1 && data[1] === 4 && data[6] === 1) {
+      const header = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      if (header.getUint16(2, true) === 0 && header.getUint16(4, true) === data.length - 8 && data.length <= 492) {
+        this.#ts.sendOpus(data.subarray(8));
+      }
+      return;
+    }
+
     const frame = decodeAudioFrame(data);
     if (!frame || frame.clientId !== 0) return;
     if (frame.pcm.length === 0 || frame.pcm.length > FRAME_SAMPLES * 3) return;
     try {
-      const encoded = this.#encoder?.encodeForVoice(frame.pcm);
-      if (encoded && encoded.byteLength > 0) this.#ts.sendOpus(encoded);
+      void this.#codecs?.request("encode",frame.pcm).then(encoded => {
+        if (!this.#closed && this.#audioAllowed() && encoded?.byteLength) this.#ts?.sendOpus(encoded as Uint8Array);
+      });
     } catch (error) {
       this.#error(`语音编码失败：${describeError(error)}`);
     }
@@ -169,6 +188,7 @@ export class VoiceSession {
 
   async #doJoin(message: Extract<ClientMessage, { t: "join" }>): Promise<void> {
     const nickname = message.nickname.trim().slice(0, 30) || "网页访客";
+    const custom = true;
     const host = typeof message.host === "string" ? message.host.trim() : "";
     const port = message.port;
     if (!host || /[\s/\\?#@]/.test(host) || !Number.isInteger(port) || port! < 1 || port! > 65535) {
@@ -181,6 +201,7 @@ export class VoiceSession {
       host,
       port: port!,
       nickname,
+      serverPassword: undefined,
       identity: message.identity,
     };
 
@@ -221,7 +242,7 @@ export class VoiceSession {
 
     this.#ts = ts;
     this.#joined = true;
-    this.#encoder = new OpusEncoder();
+    this.#codecs = new AudioCodecWorker();
     if (this.#joinTimer) {
       clearTimeout(this.#joinTimer);
       this.#joinTimer = null;
@@ -313,39 +334,21 @@ export class VoiceSession {
   }
 
   #onVoice(clientId: number, codec: number, data: Uint8Array): void {
-    if (this.#deafened) return;
+    if (this.#closed || this.#deafened) return;
     this.#speaking.set(clientId, Date.now());
     this.#speakingTimer ??= setInterval(() => this.#tickSpeaking(), 100);
     if (this.#ws.readyState !== 1) return;
     if (this.#ws.bufferedAmount > MAX_DOWNLINK_BUFFERED_BYTES) return;
 
-    const entry = this.#decoderFor(clientId);
-    entry.lastUsed = Date.now();
-    let pcm: Int16Array | null = null;
-    try {
-      pcm = entry.decoder.decode(data);
-    } catch {
-      // 损坏的音频帧直接丢弃，连接继续运行。
-      return;
-    }
-    if (!pcm || pcm.length === 0) return;
-    const frame = encodeAudioFrame(clientId, codec, pcm);
-    this.#ws.send(Buffer.from(frame), { binary: true });
+    void this.#codecs?.request("decode",data,clientId).then(result => {
+      if (this.#closed || this.#deafened || !(result instanceof Int16Array) || this.#ws.readyState !== 1) return;
+      if (this.#ws.bufferedAmount > MAX_DOWNLINK_BUFFERED_BYTES) return;
+      this.#ws.send(encodeAudioFrame(clientId,codec,result));
+    });
   }
 
   #onVoiceEnd(clientId: number): void {
-    // TeamSpeak 用空帧表示本次发言结束。
-    // 短暂保留发言标记，避免一句话中的停顿导致闪烁。
     this.#speaking.set(clientId, Date.now());
-  }
-
-  #decoderFor(clientId: number): DecoderEntry {
-    const existing = this.#decoders.get(clientId);
-    if (existing) return existing;
-    const entry: DecoderEntry = { decoder: new OpusDecoder(), lastUsed: Date.now() };
-    this.#decoders.set(clientId, entry);
-    this.#housekeepingTimer ??= setInterval(() => this.#pruneDecoders(), 5_000);
-    return entry;
   }
 
   async #setMicMuted(muted: boolean): Promise<void> {
@@ -419,20 +422,6 @@ export class VoiceSession {
     }
   }
 
-  #pruneDecoders(): void {
-    if (this.#decoders.size === 0) return;
-    const now = Date.now();
-    for (const [clientId, entry] of this.#decoders) {
-      if (now - entry.lastUsed < DECODER_IDLE_MS) continue;
-      entry.decoder.dispose();
-      this.#decoders.delete(clientId);
-    }
-    if (this.#decoders.size === 0 && this.#housekeepingTimer) {
-      clearInterval(this.#housekeepingTimer);
-      this.#housekeepingTimer = null;
-    }
-  }
-
   #requireTs(): TsConnection {
     if (!this.#ts) throw new Error("尚未连接到 TeamSpeak 服务器");
     return this.#ts;
@@ -473,25 +462,25 @@ export class VoiceSession {
   }
 
   dispose(): void {
+    this.#closed = true;
+    this.#rtp?.close();
+    this.#rtp = undefined;
     if (this.#speakingTimer) clearInterval(this.#speakingTimer);
-    if (this.#housekeepingTimer) clearInterval(this.#housekeepingTimer);
     if (this.#permissionTimer) clearInterval(this.#permissionTimer);
     for (const timer of this.#muteTimers.values()) clearTimeout(timer);
     this.#muteTimers.clear();
     if (this.#directoryTimer) clearTimeout(this.#directoryTimer);
     if (this.#joinTimer) clearTimeout(this.#joinTimer);
     this.#speakingTimer = null;
-    this.#housekeepingTimer = null;
     this.#permissionTimer = null;
     this.#directoryTimer = null;
     this.#joinTimer = null;
-    for (const entry of this.#decoders.values()) entry.decoder.dispose();
-    this.#decoders.clear();
+    this.#codecs?.close();
+    this.#codecs = null;
     this.#avatarPending.clear();
     this.#avatarCache.clear();
     this.#iconCache.clear();
-    this.#encoder?.dispose();
-    this.#encoder = null;
+
     const ts = this.#ts;
     this.#ts = null;
     this.#joined = false;

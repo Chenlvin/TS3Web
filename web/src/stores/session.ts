@@ -1,8 +1,8 @@
+import { RtpSender } from "../voice/rtp-sender";
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import {
   decodeAudioFrame,
-  encodeAudioFrame,
   encodeMessage,
   parseServerMessage,
   type ChannelInfo,
@@ -14,6 +14,7 @@ import {
   type ServerPresentation,
 } from "../../../shared/protocol";
 import { MicrophoneCapture, MicrophonePermissionError } from "../voice/microphone";
+import { VoiceSocket } from "../voice/voice-socket";
 import { PlaybackEngine } from "../voice/playback";
 import { diagnostics } from "../diagnostics";
 import { formatServerMessage } from "../teamspeak-text";
@@ -30,7 +31,7 @@ import {
   primeSfx,
 } from "../voice/sfx";
 
-export type Status = "idle" | "connecting" | "connected" | "closed" | "error";
+export type Status = "idle" | "connecting" | "connected" | "closed" | "error" | "reconnecting";
 
 export interface JoinForm {
   nickname: string;
@@ -148,7 +149,51 @@ export const useSessionStore = defineStore("session", () => {
   const inputDevices = ref<MediaDeviceInfo[]>([]);
   const outputDevices = ref<MediaDeviceInfo[]>([]);
 
-  let socket: WebSocket | null = null;
+  let socket: VoiceSocket | null = null;
+  let reconnectForm: JoinForm | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let connectTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryCount = 0;
+  let restoring = false;
+  let manualEnd = true;
+  let restoreChannel = 0;
+  let resumeMicrophoneChannel = 0;
+  let muteRestore: {micMuted:boolean;deafened:boolean} | null = null;
+  const channelPasswords = new Map<number, string>();
+  const reconnectMessage = ref("");
+
+  function cancelReconnect(): void {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    if (connectTimer) clearTimeout(connectTimer);
+    connectTimer = undefined;
+  }
+
+  function reconnect(reason: string): void {
+    if (manualEnd || !reconnectForm) return;
+    if (reconnectTimer) return;
+    if (!restoreChannel || !restoring) restoreChannel = resumeMicrophoneChannel || currentChannel.value?.id || restoreChannel;
+    cancelReconnect();
+    teardown();
+    restoring = true;
+    status.value = "reconnecting";
+    const delay = Math.min(15000, 1000 * 2 ** Math.min(retryCount++, 4));
+    reconnectMessage.value = "连接已中断，正在自动重连…";
+    error.value = reason;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (!manualEnd && reconnectForm) void connect(reconnectForm, true).catch(error => reconnect(String(error)));
+    }, delay);
+  }
+
+  window.addEventListener("pagehide", () => {
+    manualEnd = true;
+    cancelReconnect();
+    teardown();
+  });
+
+  let rtpSender: RtpSender | null = null;
+  diagnostics.rtp = async () => rtpSender?.stats() ?? {state:"closed",packets:0};
   let microphone: MicrophoneCapture | null = null;
   let playback: PlaybackEngine | null = null;
   let pingTimer: number | null = null;
@@ -348,6 +393,15 @@ export const useSessionStore = defineStore("session", () => {
 
   function handleMessage(message: ServerMessage): void {
     switch (message.t) {
+      case "rtcAnswer":
+        void rtpSender?.answer(message.sdp).catch(() => { rtpSender?.close(); socket?.rtp(false); socket?.mute(micMuted.value || deafened.value); });
+        return;
+      case "rtcError":
+        rtpSender?.close();
+        rtpSender?.mute(micMuted.value || deafened.value);
+    socket?.rtp(rtpSender?.active ?? false);
+    socket?.mute(micMuted.value || deafened.value);
+        return;
       case "hello":
         connectionId.value = message.connectionId;
         return;
@@ -367,8 +421,20 @@ export const useSessionStore = defineStore("session", () => {
           }
         }
         applyDirectory(message.channels, message.members);
-        micMuted.value = false;
-        deafened.value = false;
+        cancelReconnect();
+        if (!restoring) { micMuted.value = false; deafened.value = false; }
+        if (restoring) {
+          muteRestore = {micMuted:micMuted.value,deafened:deafened.value};
+          socket?.send(JSON.stringify({t:"mic",muted:micMuted.value}));
+          socket?.send(JSON.stringify({t:"deafen",on:deafened.value}));
+          if (restoreChannel && restoreChannel !== currentChannel.value?.id && message.channels.some(channel => channel.id === restoreChannel)) {
+            resumeMicrophoneChannel = restoreChannel;
+            socket?.send(JSON.stringify({t:"move",channelId:restoreChannel,password:channelPasswords.get(restoreChannel)}));
+          }
+        }
+        restoring = false;
+        retryCount = 0;
+        reconnectMessage.value = "";
         status.value = "connected";
         joinedAt.value = Date.now();
         error.value = null;
@@ -396,12 +462,16 @@ export const useSessionStore = defineStore("session", () => {
         }
         playJoin(masterVolume.value);
         startPing();
-        void startMicrophone();
+        if (!resumeMicrophoneChannel) void startMicrophone();
         void refreshDevices();
         return;
       }
       case "directory":
         applyDirectory(message.channels, message.members);
+        if (resumeMicrophoneChannel && currentChannel.value?.id === resumeMicrophoneChannel) {
+          resumeMicrophoneChannel = 0;
+          void startMicrophone();
+        }
         return;
       case "chat": {
         if (message.mode === "private" && message.peerId != null) {
@@ -446,6 +516,10 @@ export const useSessionStore = defineStore("session", () => {
         speakingIds.value = message.ids;
         return;
       case "status":
+        if (muteRestore) {
+          if (message.micMuted !== muteRestore.micMuted || message.deafened !== muteRestore.deafened) return;
+          muteRestore = null;
+        }
         micMuted.value = message.micMuted;
         deafened.value = message.deafened;
         playback?.setDeafened(message.deafened);
@@ -472,6 +546,9 @@ export const useSessionStore = defineStore("session", () => {
       case "error":
         if (message.fatal) {
           error.value = message.message;
+          if (restoring && !/密码错误|封禁|身份被|权限不足/.test(message.message)) { reconnect(message.message); return; }
+          manualEnd = true;
+          cancelReconnect();
           status.value = "error";
           teardown();
         } else {
@@ -479,8 +556,11 @@ export const useSessionStore = defineStore("session", () => {
         }
         return;
       case "closed":
+        if (!/踢出|封禁/.test(message.reason)) { reconnect(message.reason); return; }
+        manualEnd = true;
+        cancelReconnect();
         error.value = message.reason;
-        status.value = status.value === "error" ? "error" : "closed";
+        status.value = "closed";
         teardown();
         return;
       default:
@@ -495,11 +575,14 @@ export const useSessionStore = defineStore("session", () => {
     playback?.push(frame.clientId, frame.pcm);
   }
 
-  async function connect(form: JoinForm): Promise<void> {
+  async function connect(form: JoinForm, retry = false): Promise<void> {
     if (status.value === "connecting" || status.value === "connected") return;
+    cancelReconnect();
+    const connectionGeneration = audioGeneration;
+    if (!retry) { manualEnd = false; reconnectForm = {...form}; restoreChannel = 0; retryCount = 0; restoring = false; channelPasswords.clear(); }
     error.value = null;
-    status.value = "connecting";
-    chat.value = [];
+    status.value = retry ? "reconnecting" : "connecting";
+    if (!retry) chat.value = [];
     dmContacts.value = {};
     dmPeer.value = null;
     clearUnread();
@@ -511,29 +594,48 @@ export const useSessionStore = defineStore("session", () => {
 
     // 在用户点击加入时创建音频上下文，
     // 避免浏览器的自动播放策略暂停播放。
-    playback ??= new PlaybackEngine();
-    playback.setMasterVolume(masterVolume.value);
+    const engine = playback ??= new PlaybackEngine();
+    engine.setMasterVolume(masterVolume.value);
     primeSfx();
-    await playback.resume();
-    if (outputDeviceId.value) await playback.setOutputDevice(outputDeviceId.value);
-
-    const ws = new WebSocket(socketUrl());
-    ws.binaryType = "arraybuffer";
+    await engine.resume();
+    if (outputDeviceId.value) await engine.setOutputDevice(outputDeviceId.value);
+    if (manualEnd || connectionGeneration !== audioGeneration) return;
+    const outputPort = await engine.connectTransport();
+    if (manualEnd || connectionGeneration !== audioGeneration) { outputPort?.close(); return; }
+    const ws = new VoiceSocket(socketUrl(), (sent, received, level) => {
+      if (socket !== ws) return;
+      sentFrames.value += sent;
+      diagnostics.sentFrames += sent;
+      receivedFrames.value += received;
+      micLevel.value = level;
+      diagnostics.micLevel = level;
+      if (level > 0.015 && !micMuted.value && !deafened.value) {
+        selfSpeaking.value = true;
+        if (speakingTimer) window.clearTimeout(speakingTimer);
+        speakingTimer = window.setTimeout(() => {
+          selfSpeaking.value = false;
+        }, 350);
+      }
+    });
+    if (outputPort) ws.attach("playback", outputPort);
     socket = ws;
 
+    connectTimer = setTimeout(() => { if (socket === ws) reconnect("连接语音网关超时"); }, 25000);
     ws.addEventListener("open", () => {
+      if (socket !== ws || manualEnd) return;
       ws.send(
         JSON.stringify({
           t: "join",
           nickname: form.nickname,
-          host: form.host,
-          port: form.port,
+          host: form.host, port: form.port,
           identity: identity.value || undefined,
         }),
       );
     });
 
-    ws.addEventListener("message", (event) => {
+    ws.addEventListener("message", (raw) => {
+      if (socket !== ws || manualEnd) return;
+      const event = raw as MessageEvent;
       if (typeof event.data === "string") {
         const message = parseServerMessage(event.data);
         if (message) handleMessage(message);
@@ -543,26 +645,13 @@ export const useSessionStore = defineStore("session", () => {
     });
 
     ws.addEventListener("error", () => {
-      if (status.value === "connected" || status.value === "connecting") {
-        error.value = "无法连接到本地语音网关，请确认网关正在运行";
-        status.value = "error";
-        // 错误提示与其他通知一样显示在页面底部。
-        showToast(error.value);
-      }
-      teardown();
+      if (socket === ws) reconnect("无法连接到语音网关");
     });
-
     ws.addEventListener("close", () => {
-      if (status.value === "connected") {
-        error.value = error.value ?? "会话已结束";
-        status.value = "closed";
-      } else if (status.value === "connecting") {
-        error.value = error.value ?? "连接被关闭";
-        status.value = "error";
-      }
-      teardown();
+      if (socket === ws) reconnect("语音连接已中断");
     });
   }
+
 
   async function startMicrophone(): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -575,28 +664,6 @@ export const useSessionStore = defineStore("session", () => {
         deviceId: micDeviceId.value || undefined,
         gain: micGain.value,
         denoise: denoise.value,
-        onFrame: (pcm) => {
-          if (generation !== audioGeneration) return;
-          if (micMuted.value || deafened.value) return;
-          const current = socket;
-          if (!current || current.readyState !== WebSocket.OPEN) return;
-          if (current.bufferedAmount > 24_000) return;
-          current.send(encodeAudioFrame(0, 4, pcm));
-          sentFrames.value += 1;
-          diagnostics.sentFrames += 1;
-        },
-        onLevel: (level) => {
-          if (generation !== audioGeneration) return;
-          micLevel.value = level;
-          diagnostics.micLevel = level;
-          if (level > 0.015 && !micMuted.value && !deafened.value) {
-            selfSpeaking.value = true;
-            if (speakingTimer) window.clearTimeout(speakingTimer);
-            speakingTimer = window.setTimeout(() => {
-              selfSpeaking.value = false;
-            }, 350);
-          }
-        },
         onDenoiseStatus: (mode) => {
           if (generation !== audioGeneration) return;
           diagnostics.denoise = mode;
@@ -607,7 +674,14 @@ export const useSessionStore = defineStore("session", () => {
         return;
       }
       microphone = capture;
-      capture.setMuted(micMuted.value || deafened.value);
+      rtpSender?.close();
+      const rtc = new RtpSender(capture.mediaStream, text => socket?.send(text), active => {
+        if (rtpSender === rtc) socket?.rtp(active);
+      });
+      rtpSender = rtc;
+      rtc.mute(micMuted.value || deafened.value);
+      void rtc.start().catch(() => { if (rtpSender === rtc) { rtc.close(); socket?.rtp(false); socket?.mute(micMuted.value || deafened.value); } });
+      socket?.attach("capture", capture.connectTransport(), micMuted.value || deafened.value);
     } catch (failure) {
       if (generation !== audioGeneration) return;
       if (failure instanceof MicrophonePermissionError) microphonePermissionNotice.value = failure.message;
@@ -616,6 +690,9 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   async function restartMicrophone(): Promise<void> {
+    socket?.rtp(false);
+    rtpSender?.close();
+    rtpSender = null;
     const old = microphone;
     microphone = null;
     await old?.stop();
@@ -636,6 +713,9 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   function teardown(): void {
+    rtpSender?.close();
+    rtpSender = null;
+    resumeMicrophoneChannel = 0;
     audioGeneration += 1;
     stopPing();
     if (speakingTimer) window.clearTimeout(speakingTimer);
@@ -645,6 +725,7 @@ export const useSessionStore = defineStore("session", () => {
     void mic?.stop();
     playback?.dispose();
     playback = null;
+    socket?.close();
     socket = null;
     connectionId.value = "";
     serverPresentation.value = {};
@@ -664,12 +745,13 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   function leave(): void {
+    manualEnd = true;
+    muteRestore = null;
+    reconnectForm = null;
+    restoring = false;
+    cancelReconnect();
+    reconnectMessage.value = "";
     if (!deafened.value) playLeave(masterVolume.value);
-    try {
-      socket?.close(1000, "leave");
-    } catch {
-      // 连接已断开。
-    }
     teardown();
     status.value = "idle";
     error.value = null;
@@ -692,7 +774,7 @@ export const useSessionStore = defineStore("session", () => {
 
   function toggleMic(): void {
     micMuted.value = !micMuted.value;
-    microphone?.setMuted(micMuted.value || deafened.value);
+    socket?.mute(micMuted.value || deafened.value);
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "mic", muted: micMuted.value }));
     // 连续点击时避免提示音叠加。
     const now = performance.now();
@@ -705,12 +787,14 @@ export const useSessionStore = defineStore("session", () => {
   function toggleDeafen(): void {
     deafened.value = !deafened.value;
     playback?.setDeafened(deafened.value);
-    microphone?.setMuted(micMuted.value || deafened.value);
+    socket?.mute(micMuted.value || deafened.value);
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "deafen", on: deafened.value }));
     if (deafened.value) selfSpeaking.value = false;
   }
 
   function move(channelId: number, password?: string): void {
+    if (resumeMicrophoneChannel) resumeMicrophoneChannel = channelId;
+    if (password) channelPasswords.set(channelId,password);
     if (socket?.readyState !== WebSocket.OPEN) return;
     // 切换时清除旧频道的权限结果。
     canSpeakFromServer.value = null;
@@ -834,6 +918,7 @@ export const useSessionStore = defineStore("session", () => {
     toast,
     pokes,
     microphonePermissionNotice,
+    reconnectMessage,
     serverName,
     connectionId,
     serverPresentation,

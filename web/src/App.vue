@@ -12,7 +12,8 @@ const version = pkg.version;
 <template>
   <div class="app-shell">
     <main class="view">
-      <RoomView v-if="store.status === 'connected'" />
+      <div v-if="store.status === 'reconnecting'" role="status" style="padding: 10px; text-align: center; background: #453817; color: #ffe6a1">{{ store.reconnectMessage }}</div>
+      <RoomView v-if="store.status === 'connected' || store.status === 'reconnecting'" />
       <ConnectView v-else />
     </main>
 

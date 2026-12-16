@@ -3,7 +3,9 @@
  * 每块音频长 20 毫秒，以降低延迟。
  * 独立增益使每位成员的音量可以单独调节。
  */
-import { SAMPLE_RATE, toFloat32 } from "../../../shared/protocol";
+import { SAMPLE_RATE } from "../../../shared/protocol";
+
+import mixerUrl from "./mixer.worklet.js?url";
 
 interface MemberOutput {
   gain: GainNode;
@@ -22,6 +24,7 @@ const IDLE_EVICT_MS = 20_000;
 export class PlaybackEngine {
   readonly context: AudioContext;
   #master: GainNode;
+  #mixer?: AudioWorkletNode;
   #members = new Map<number, MemberOutput>();
   #masterVolume = 1;
   #deafened = false;
@@ -32,6 +35,23 @@ export class PlaybackEngine {
     this.#master = this.context.createGain();
     this.#master.gain.value = this.#masterVolume;
     this.#master.connect(this.context.destination);
+  }
+
+  async connectTransport(): Promise<MessagePort | undefined> {
+    if (!this.context.audioWorklet || this.context.sampleRate !== SAMPLE_RATE) return;
+    try {
+      await this.context.audioWorklet.addModule(mixerUrl);
+      this.#mixer = new AudioWorkletNode(this.context, "ts3web-mixer", {
+        numberOfInputs: 0, outputChannelCount: [1],
+      });
+      this.#mixer.connect(this.#master);
+      const channel = new MessageChannel();
+      this.#mixer.port.postMessage({ port: channel.port1 }, [channel.port1]);
+      return channel.port2;
+    } catch {
+      // 无法加载音频处理器时继续使用兼容播放路径。
+      return;
+    }
   }
 
   async resume(): Promise<void> {
@@ -51,6 +71,7 @@ export class PlaybackEngine {
 
   setDeafened(deafened: boolean): void {
     this.#deafened = deafened;
+    this.#mixer?.port.postMessage({ muted: deafened });
     this.#master.gain.value = deafened ? 0 : this.#masterVolume;
     if (deafened) {
       for (const member of this.#members.values()) this.#clearPending(member);
@@ -58,6 +79,10 @@ export class PlaybackEngine {
   }
 
   setMemberVolume(clientId: number, volume: number): void {
+    if (this.#mixer) {
+      this.#mixer.port.postMessage({ id: clientId, volume: clamp(volume) });
+      return;
+    }
     this.#member(clientId).gain.gain.value = clamp(volume);
   }
 
@@ -72,9 +97,8 @@ export class PlaybackEngine {
     const now = context.currentTime;
 
     const buffer = context.createBuffer(1, pcm.length, SAMPLE_RATE);
-    const channel = new Float32Array(pcm.length);
-    channel.set(toFloat32(pcm));
-    buffer.copyToChannel(channel, 0);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < pcm.length; i += 1) channel[i] = pcm[i]! / 32768;
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(member.gain);
@@ -89,7 +113,7 @@ export class PlaybackEngine {
       member.lead = Math.max(START_LEAD_SECONDS, member.lead - 0.01);
       member.stableFrames = 0;
     }
-    const start = member.nextTime > now ? member.nextTime : now + member.lead;
+    const start = member.nextTime > now ? member.nextTime : now + Math.max(member.lead, document.hidden ? 0.14 : START_LEAD_SECONDS);
     member.sources.add(source);
     source.start(start);
     member.nextTime = start + buffer.duration;
@@ -103,6 +127,7 @@ export class PlaybackEngine {
   }
 
   removeMember(clientId: number): void {
+    this.#mixer?.port.postMessage({ remove: clientId });
     const member = this.#members.get(clientId);
     if (!member) return;
     this.#clearPending(member);
@@ -111,6 +136,7 @@ export class PlaybackEngine {
   }
 
   dispose(): void {
+    this.#mixer?.disconnect();
     for (const clientId of [...this.#members.keys()]) this.removeMember(clientId);
     this.#master.disconnect();
     void this.context.close().catch(() => undefined);
@@ -149,9 +175,9 @@ export class PlaybackEngine {
 
 function createContext(): AudioContext {
   try {
-    return new AudioContext({ latencyHint: "interactive", sampleRate: SAMPLE_RATE });
+    return new AudioContext({ latencyHint: "balanced", sampleRate: SAMPLE_RATE });
   } catch {
-    return new AudioContext({ latencyHint: "interactive" });
+    return new AudioContext({ latencyHint: "balanced" });
   }
 }
 
