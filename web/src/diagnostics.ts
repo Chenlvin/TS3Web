@@ -7,6 +7,8 @@ import { sfxStats } from "./voice/sfx";
 export type DenoiseMode = "unknown" | "off" | "rnnoise" | "fallback";
 
 export const diagnostics = {
+  latency: {gatewayMs:0,teamspeakMs:null as number | null},
+  nativeAudio: () => ({state:"closed" as string,levels:[] as number[]}),
   rtp: async () => ({ state: "closed" as string, packets: 0 }),
   sfx: sfxStats,
   denoise: "unknown" as DenoiseMode,

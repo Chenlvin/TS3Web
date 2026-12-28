@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useSessionStore } from "../stores/session";
 import { beginSliderDrag, endSliderDrag, updateSliderValue } from "../drag-value";
 import Icon from "./Icon.vue";
@@ -10,10 +10,13 @@ const emit = defineEmits<{ settings: []; chat: [] }>();
 const now = ref(Date.now());
 const confirmingLeave = ref(false);
 const confirmingShare = ref(false);
-function openExternalShare(): void {
-  window.open("https://demo.piik.tv/", "_blank", "noopener,noreferrer");
-  confirmingShare.value = false;
-}
+const screen = store.screens.state;
+watch(() => screen.local, (current, previous) => {
+  if (previous && !current) {
+    confirmingShare.value = false;
+    if (store.status === "connected") store.showToast("屏幕共享已结束");
+  }
+}, { flush: "sync" });
 
 function requestLeave(): void {
   confirmingLeave.value = true;
@@ -39,7 +42,7 @@ const elapsed = computed(() => {
 const statusText = computed(() => {
   if (store.deafened) return "已闭麦";
   if (store.micMuted) return "麦克风已静音";
-  return "语音已连接";
+  return store.nativeTransport ? "语音已连接 · WebRTC" : "语音已连接 · 兼容语音";
 });
 
 /**
@@ -120,7 +123,7 @@ function onSliderStart(event: PointerEvent): void {
           @click="confirmingShare = true"
         >
           <Icon name="screen" :size="16" />
-          <span class="settings-text">共享屏幕</span>
+          <span class="settings-text">{{ screen.local ? '共享中 · '+screen.viewers : screen.watching ? '观看中' : screen.items.length ? '观看共享 · '+screen.items.length : '共享屏幕' }}</span>
         </button>
         <button type="button" class="settings side-btn" title="音频设置" @click="emit('settings')">
           <Icon name="settings" :size="16" />
@@ -186,12 +189,49 @@ function onSliderStart(event: PointerEvent): void {
 
   <Teleport to="body">
     <div v-if="confirmingShare" class="overlay" @click.self="confirmingShare = false" @keydown.esc="confirmingShare = false">
-      <section class="dialog card" role="dialog" aria-modal="true" aria-label="共享屏幕确认">
-        <h2>共享屏幕</h2>
-        <p class="hint">共享屏幕需要前往其他页面</p>
+      <section class="dialog card share-dialog" :class="{ viewing: screen.video || screen.local }" role="dialog" aria-modal="true" aria-label="共享屏幕确认">
+        <h2 class="share-title">共享屏幕 <span>连接模式 · P2P</span></h2>
+        <p v-if="!screen.supported" class="hint">当前服务器未启用 TS6 点对点共享</p>
+        <template v-else>
+          <p class="hint">同频道成员可直接观看，切换频道会停止共享。</p>
+          <p v-if="screen.video" class="hint">默认静音，可在播放器中开启声音。</p>
+          <video v-if="screen.video" :srcObject="screen.video" autoplay muted playsinline controls style="width:100%;max-height:55vh;background:black" />
+          <video v-else-if="screen.local" :srcObject="screen.local" autoplay muted playsinline style="width:100%;max-height:35vh" />
+          <button v-if="screen.watching" class="btn-danger" @click="store.screens.close('watch',true)">{{ screen.video ? '停止观看' : '等待连接 · 取消观看' }}</button>
+          <section v-else-if="screen.items.length" class="streams">
+            <h3>频道内正在共享 <span>{{ screen.items.length }}</span></h3>
+            <button v-for="item in screen.items" :key="item.id" class="stream-row" type="button"
+              :aria-label="'观看 ' + item.name + ' 的共享'" @click="store.screens.watchStream(item.id)">
+              <span class="stream-symbol"><Icon name="screen" :size="21" /></span>
+              <strong :title="item.name">{{ item.name }}</strong>
+              <span class="watch-action">观看</span>
+            </button>
+          </section>
+          <fieldset v-if="!screen.local" class="share-options" :disabled="screen.picking">
+            <label>观众人数限制（0 不限制）
+              <input v-model.number="screen.viewerLimit" type="number" min="0" max="65535" step="1" required />
+            </label>
+            <label>清晰度
+              <select v-model="screen.height">
+                <option v-for="h in [720,1080]" :key="h" :value="h">{{ h }}p</option>
+              </select>
+            </label>
+            <label>音频比特率
+              <select v-model="screen.audioKbps">
+                <option v-for="rate in [96,128,192,256]" :key="rate" :value="rate">{{ rate }} kbps</option>
+              </select>
+            </label>
+            <label>帧率
+              <select v-model="screen.fps">
+                <option v-for="fps in [30,60]" :key="fps" :value="fps">{{ fps }} FPS</option>
+              </select>
+            </label>
+          </fieldset>
+        </template>
         <div class="dialog-actions">
-          <button type="button" class="btn-ghost" @click="confirmingShare = false">取消</button>
-          <button type="button" class="btn-ghost" @click="openExternalShare">确认</button>
+          <button type="button" class="btn-ghost" @click="confirmingShare = false">收起</button>
+          <button v-if="screen.local" class="btn-danger" @click="store.screens.close('publish',true)">停止共享 · {{ screen.live ? screen.viewers+' 人观看' : '发布中' }}</button>
+          <button v-else-if="screen.supported" class="btn btn-primary" :disabled="screen.picking" @click="store.screens.start()">发起共享</button>
         </div>
       </section>
     </div>
@@ -506,6 +546,73 @@ function onSliderStart(event: PointerEvent): void {
   box-shadow: var(--shadow);
 }
 
+.share-dialog {
+  width: min(480px, 94vw);
+  max-height: 90dvh;
+  overflow: auto;
+}
+.share-title { display:flex; align-items:center; justify-content:space-between; }
+.share-title span { font-size:12px; font-weight:500; color:#65e0af; }
+.share-options {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:14px;
+  margin:0;
+  padding:14px 0 0;
+  min-width:0;
+  border:0;
+  border-top:1px solid var(--bg-elev-3);
+}
+.share-options label { display:grid; gap:6px; align-content:end; color:var(--text-normal); font-size:13px; }
+.share-options input, .share-options select {
+  width:100%;
+  min-width:0;
+  height:36px;
+  padding:0 10px;
+  border:1px solid var(--bg-elev-3);
+  border-radius:6px;
+  background:var(--bg);
+  color:var(--text);
+  font-size:14px;
+}
+.share-options input:invalid { border-color:var(--danger); }
+.share-dialog.viewing { width: min(760px, 94vw); }
+.share-dialog .dialog-actions > button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 38px;
+  padding: 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 6px;
+}
+.streams { display: grid; gap: 8px; min-width: 0; }
+.streams h3 { margin: 4px 0; font-size: 14px; }
+.streams h3 span { color: #65e0af; margin-left: 4px; }
+.stream-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #478474;
+  border-radius: 9px;
+  background: #263d39;
+  color: var(--text);
+}
+.stream-row:hover, .stream-row:focus-visible { background: #30504a; border-color: #65e0af; }
+.stream-symbol { display: inline-flex; color: #65e0af; flex: none; }
+.stream-row strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 15px; }
+.watch-action {
+  flex: none;
+  margin-left: auto;
+  padding: 6px 16px;
+  background: #65e0af;
+  color: #12352c;
+  font-weight: 700;
+  border-radius: 6px;
+}
 .dialog h2 {
   margin: 0;
   font-size: 16px;

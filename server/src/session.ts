@@ -1,3 +1,4 @@
+import { packetSamples } from "./opus";
 import { RtpUplink } from "./rtp-uplink";
 /**
  * 每个浏览器会话包含一个 WebSocket、独立的 TeamSpeak 客户端
@@ -21,6 +22,7 @@ import {
   type MemberInfo,
   type ServerMessage,
 } from "../../shared/protocol";
+import { Screens } from "./screens";
 import { AudioCodecWorker } from "./audio-codec-worker";
 import { config } from "./config";
 import { TsConnection, describeError, type TsOptions } from "./teamspeak";
@@ -44,8 +46,10 @@ export class VoiceSession {
   #ws: WebSocket;
   #rtp?: RtpUplink;
   #rtpNegotiating = false;
+  #screens?: Screens;
   #ts: TsConnection | null = null;
   #codecs: AudioCodecWorker | null = null;
+  #lastCodecUse = 0;
   #avatarPending = new Map<string, Promise<Uint8Array | undefined>>();
   #avatarCache = new Map<string, MediaEntry>();
   #iconCache = new Map<number, MediaEntry>();
@@ -83,12 +87,15 @@ export class VoiceSession {
       return;
     }
     switch (message.t) {
+      case "screen":
+        if(raw.length <= 65536) await this.#screens?.handle(message);
+        return;
       case "rtcOffer":
         if (!this.#joined || this.#rtpNegotiating || typeof message.sdp !== "string" || message.sdp.length > 65536) return;
         this.#rtpNegotiating = true;
         this.#rtp?.close();
         try {
-          this.#rtp = new RtpUplink(data => { if (this.#audioAllowed()) this.#ts?.sendOpus(data); });
+          this.#rtp = new RtpUplink(data => { if (this.#audioAllowed()) this.#ts?.sendOpus(data); }, (clientId,mid) => this.#send({t:"rtcTrack",clientId,mid}));
           const sdp = await this.#rtp.answer(message.sdp);
           if (!this.#closed) this.#send({t:"rtcAnswer",sdp});
         } catch { this.#rtp?.close(); this.#rtp = undefined; this.#send({t:"rtcError",message:"WebRTC 连接失败，使用兼容语音"}); }
@@ -162,7 +169,9 @@ export class VoiceSession {
     if (!frame || frame.clientId !== 0) return;
     if (frame.pcm.length === 0 || frame.pcm.length > FRAME_SAMPLES * 3) return;
     try {
-      void this.#codecs?.request("encode",frame.pcm).then(encoded => {
+      this.#lastCodecUse = Date.now();
+      this.#codecs ??= new AudioCodecWorker();
+      void this.#codecs.request("encode",frame.pcm).then(encoded => {
         if (!this.#closed && this.#audioAllowed() && encoded?.byteLength) this.#ts?.sendOpus(encoded as Uint8Array);
       });
     } catch (error) {
@@ -188,7 +197,6 @@ export class VoiceSession {
 
   async #doJoin(message: Extract<ClientMessage, { t: "join" }>): Promise<void> {
     const nickname = message.nickname.trim().slice(0, 30) || "网页访客";
-    const custom = true;
     const host = typeof message.host === "string" ? message.host.trim() : "";
     const port = message.port;
     if (!host || /[\s/\\?#@]/.test(host) || !Number.isInteger(port) || port! < 1 || port! > 65535) {
@@ -242,7 +250,7 @@ export class VoiceSession {
 
     this.#ts = ts;
     this.#joined = true;
-    this.#codecs = new AudioCodecWorker();
+    this.#codecs = null;
     if (this.#joinTimer) {
       clearTimeout(this.#joinTimer);
       this.#joinTimer = null;
@@ -259,6 +267,7 @@ export class VoiceSession {
       channels: ts.channels(),
       members: ts.members(),
     });
+    this.#screens = new Screens(ts.streamClient, event => this.#send(event));
     this.#lastDirectoryJson = JSON.stringify({ channels: ts.channels(), members: ts.members() });
     // 本客户端不会收到自己的加入事件，因此在此补发通知。
     this.#send({
@@ -338,9 +347,17 @@ export class VoiceSession {
     this.#speaking.set(clientId, Date.now());
     this.#speakingTimer ??= setInterval(() => this.#tickSpeaking(), 100);
     if (this.#ws.readyState !== 1) return;
+    if ((codec === 4 || codec === 5) && packetSamples(data) === 960 && this.#rtp?.forward(clientId,data)) {
+      if (this.#codecs && Date.now() - this.#lastCodecUse > 30000) {
+        this.#codecs.close();
+        this.#codecs = null;
+      }
+      return;
+    }
     if (this.#ws.bufferedAmount > MAX_DOWNLINK_BUFFERED_BYTES) return;
-
-    void this.#codecs?.request("decode",data,clientId).then(result => {
+    this.#lastCodecUse = Date.now();
+    this.#codecs ??= new AudioCodecWorker();
+    void this.#codecs.request("decode",data,clientId).then(result => {
       if (this.#closed || this.#deafened || !(result instanceof Int16Array) || this.#ws.readyState !== 1) return;
       if (this.#ws.bufferedAmount > MAX_DOWNLINK_BUFFERED_BYTES) return;
       this.#ws.send(encodeAudioFrame(clientId,codec,result));
@@ -482,6 +499,8 @@ export class VoiceSession {
     this.#iconCache.clear();
 
     const ts = this.#ts;
+    this.#screens?.dispose();
+    this.#screens = undefined;
     this.#ts = null;
     this.#joined = false;
     void ts?.disconnect();

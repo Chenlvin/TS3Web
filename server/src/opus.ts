@@ -17,7 +17,7 @@ const BITRATE = 48_000;
 /** OpusScript 的输出内存最多容纳 60 毫秒，解码前检查包时长。 */
 const MAX_FRAME_SAMPLES = 2880;
 
-function packetSamples(frame: Uint8Array): number {
+export function packetSamples(frame: Uint8Array): number {
   if (frame.length === 0 || frame.length > 3828) return 0;
   const toc = frame[0]!;
   const samples = (toc & 128) ? 120 << ((toc >> 3) & 3)

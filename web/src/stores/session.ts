@@ -1,5 +1,6 @@
 import { RtpSender } from "../voice/rtp-sender";
-import { computed, ref } from "vue";
+import { createScreens } from "../screens";
+import { computed, ref, watch } from "vue";
 import { defineStore } from "pinia";
 import {
   decodeAudioFrame,
@@ -161,6 +162,7 @@ export const useSessionStore = defineStore("session", () => {
   let muteRestore: {micMuted:boolean;deafened:boolean} | null = null;
   const channelPasswords = new Map<number, string>();
   const reconnectMessage = ref("");
+  const nativeTransport = ref(false);
 
   function cancelReconnect(): void {
     if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -196,6 +198,7 @@ export const useSessionStore = defineStore("session", () => {
   diagnostics.rtp = async () => rtpSender?.stats() ?? {state:"closed",packets:0};
   let microphone: MicrophoneCapture | null = null;
   let playback: PlaybackEngine | null = null;
+  diagnostics.nativeAudio = () => ({state:playback?.context.state ?? "closed",levels:playback?.nativeLevels() ?? []});
   let pingTimer: number | null = null;
   let speakingTimer: number | null = null;
   let toastTimer: number | null = null;
@@ -282,6 +285,9 @@ export const useSessionStore = defineStore("session", () => {
       // 存储已满或不可用时仍可继续会话。
     }
   }
+
+  const screens=createScreens(m=>socket?.send(JSON.stringify(m)),showToast);
+  watch(status,s=>{ if(s!=="connected") screens.reset(); },{flush:"sync"});
 
   function showToast(message: string): void {
     toast.value = message;
@@ -393,10 +399,15 @@ export const useSessionStore = defineStore("session", () => {
 
   function handleMessage(message: ServerMessage): void {
     switch (message.t) {
+      case "rtcTrack":
+        rtpSender?.mapTrack(message.clientId,message.mid);
+        return;
+      case "screen": void screens.receive(message); break;
       case "rtcAnswer":
         void rtpSender?.answer(message.sdp).catch(() => { rtpSender?.close(); socket?.rtp(false); socket?.mute(micMuted.value || deafened.value); });
         return;
       case "rtcError":
+        nativeTransport.value = false;
         rtpSender?.close();
         rtpSender?.mute(micMuted.value || deafened.value);
     socket?.rtp(rtpSender?.active ?? false);
@@ -528,6 +539,8 @@ export const useSessionStore = defineStore("session", () => {
         // 将浏览器到网关与网关到 TeamSpeak 的往返延迟相加，
         // 得到用户实际等待的时间。
         const gatewayRtt = Date.now() - message.at;
+        diagnostics.latency.gatewayMs = gatewayRtt;
+        diagnostics.latency.teamspeakMs = message.ts3Rtt ?? null;
         pingMs.value = gatewayRtt + (message.ts3Rtt ?? 0);
         return;
       }
@@ -676,8 +689,8 @@ export const useSessionStore = defineStore("session", () => {
       microphone = capture;
       rtpSender?.close();
       const rtc = new RtpSender(capture.mediaStream, text => socket?.send(text), active => {
-        if (rtpSender === rtc) socket?.rtp(active);
-      });
+        if (rtpSender === rtc) { nativeTransport.value = active; socket?.rtp(active); }
+      }, (id,stream) => playback?.attachStream(id,stream));
       rtpSender = rtc;
       rtc.mute(micMuted.value || deafened.value);
       void rtc.start().catch(() => { if (rtpSender === rtc) { rtc.close(); socket?.rtp(false); socket?.mute(micMuted.value || deafened.value); } });
@@ -713,6 +726,7 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   function teardown(): void {
+    nativeTransport.value = false;
     rtpSender?.close();
     rtpSender = null;
     resumeMicrophoneChannel = 0;
@@ -919,6 +933,7 @@ export const useSessionStore = defineStore("session", () => {
     pokes,
     microphonePermissionNotice,
     reconnectMessage,
+    nativeTransport,
     serverName,
     connectionId,
     serverPresentation,
@@ -927,6 +942,7 @@ export const useSessionStore = defineStore("session", () => {
     serverIconUrl,
     avatarUrl,
     dismissWelcome,
+    screens,
     selfId,
     nickname,
     identity,

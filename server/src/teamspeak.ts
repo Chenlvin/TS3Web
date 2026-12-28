@@ -67,6 +67,7 @@ function toMemberInfo(entry: ClientEntry): MemberInfo {
   return {
     id: Number(entry.id),
     nickname: entry.nickname,
+    isStreaming: entry.isStreaming === true,
     channelId: Number(entry.channelID),
     uid: entry.uid === undefined ? undefined : String(entry.uid),
     avatar: entry.avatar && entry.avatar.length > 0 ? entry.avatar : undefined,
@@ -143,6 +144,8 @@ export class TsConnection {
     }
     return generateIdentitySync(8);
   }
+
+  get streamClient() { return this.#client; }
 
   get identity(): string {
     return this.#identity.export();

@@ -259,6 +259,10 @@ onBeforeUnmount(clearPending);
               {{ row.member.nickname }}
               <em v-if="row.member.id === store.selfId">（你）</em>
             </span>
+            <span
+              v-if="row.member.id === store.selfId ? store.screens.state.live : row.member.isStreaming || store.screens.state.items.some(item => item.clientId === row.member.id)"
+              class="streaming-icon" title="正在共享屏幕" role="img" aria-label="正在共享屏幕"
+            ><Icon name="screen" :size="16" /></span>
             <Icon v-if="row.member.inputMuted" name="mic-off" :size="14" class="muted-icon" />
             <Icon v-if="row.member.outputMuted" name="headphones-off" :size="14" class="muted-icon" />
             <span v-if="row.member.away" class="away">离开</span>
@@ -459,6 +463,12 @@ onBeforeUnmount(clearPending);
   font-style: normal;
   color: var(--muted-3);
   font-size: 12px;
+}
+
+.streaming-icon {
+  display: inline-flex;
+  flex: none;
+  color: #65e0af;
 }
 
 .muted-icon {

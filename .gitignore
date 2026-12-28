@@ -9,6 +9,5 @@ dist/
 release/
 dist-image/
 .tmp/
-web/dist-b/
 .env.*
 .codex/

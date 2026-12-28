@@ -38,6 +38,7 @@ export interface ChannelInfo {
 }
 
 export interface MemberInfo {
+  isStreaming?: boolean;
   id: number;
   nickname: string;
   channelId: number;
@@ -86,7 +87,14 @@ export interface ChatLine {
 }
 
 /** 客户端发往网关的消息。 */
+type Candidate = {candidate:string; sdpMid:string|null; sdpMLineIndex:number|null};
+type Signal = {op:"offer"|"answer";sdp:string} | {op:"ice";ice:Candidate} | {op:"close"};
+export type ScreenCommand = {t:"screen";key:string} & (Signal | {op:"publish";audio:boolean;viewerLimit:number} | {op:"watch";id:string} | {op:"stop"});
+export type ScreenEvent = {t:"screen"} & ({op:"list";supported:boolean;items:{id:string;clientId:number;name:string}[]} |
+  ({key:string} & (Signal | {op:"request"|"ready"|"live"} | {op:"error";message:string})));
+
 export type ClientMessage =
+  | ScreenCommand
   | { t: "rtcOffer"; sdp: string }
   | {
       t: "join";
@@ -105,6 +113,8 @@ export type ClientMessage =
 
 /** 网关发往客户端的消息。 */
 export type ServerMessage =
+  | ScreenEvent
+  | { t: "rtcTrack"; clientId: number; mid: string }
   | { t: "rtcAnswer"; sdp: string }
   | { t: "rtcError"; message: string }
   | { t: "hello"; connectionId: string; protocol: number }

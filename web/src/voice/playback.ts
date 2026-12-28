@@ -24,6 +24,50 @@ const IDLE_EVICT_MS = 20_000;
 export class PlaybackEngine {
   readonly context: AudioContext;
   #master: GainNode;
+  #analysers = new Map<number, AnalyserNode>();
+  nativeLevels(): number[] {
+    return [...this.#analysers.values()].map(analyser => {
+      const samples = new Float32Array(analyser.fftSize);
+      analyser.getFloatTimeDomainData(samples);
+      return Math.sqrt(samples.reduce((sum,value) => sum+value*value,0)/samples.length);
+    });
+  }
+  #streams = new Map<number, MediaStreamAudioSourceNode>();
+  #nativeElements = new Map<number, HTMLAudioElement>();
+  attachStream(id: number, stream: MediaStream): void {
+    for (const [previous, source] of this.#streams) {
+      if (previous !== id && source.mediaStream.getAudioTracks()[0]?.id === stream.getAudioTracks()[0]?.id) {
+        source.disconnect();
+        this.#streams.delete(previous);
+        this.#analysers.get(previous)?.disconnect();
+        this.#analysers.delete(previous);
+        const element = this.#nativeElements.get(previous);
+        if (element) { element.pause(); element.srcObject = null; element.remove(); }
+        this.#nativeElements.delete(previous);
+      }
+    }
+    this.#streams.get(id)?.disconnect();
+    const previousElement = this.#nativeElements.get(id);
+    if (previousElement) { previousElement.pause(); previousElement.srcObject = null; previousElement.remove(); }
+    // 媒体元素驱动原生接收音轨的解码时钟，播放音量由增益节点统一控制。
+    const element = document.createElement("audio");
+    element.autoplay = true;
+    element.volume = 0;
+    element.srcObject = stream;
+    element.setAttribute("playsinline","");
+    element.hidden = true;
+    document.body.append(element);
+    this.#nativeElements.set(id,element);
+    void element.play().catch(() => undefined);
+    this.#clearPending(this.#member(id));
+    const source = this.context.createMediaStreamSource(stream);
+    const analyser = this.context.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser).connect(this.#member(id).gain);
+    this.#analysers.get(id)?.disconnect();
+    this.#analysers.set(id,analyser);
+    this.#streams.set(id,source);
+  }
   #mixer?: AudioWorkletNode;
   #members = new Map<number, MemberOutput>();
   #masterVolume = 1;
@@ -55,6 +99,7 @@ export class PlaybackEngine {
   }
 
   async resume(): Promise<void> {
+    for (const element of this.#nativeElements.values()) void element.play().catch(() => undefined);
     if (this.context.state === "suspended") await this.context.resume().catch(() => undefined);
   }
 
@@ -79,6 +124,7 @@ export class PlaybackEngine {
   }
 
   setMemberVolume(clientId: number, volume: number): void {
+    this.#member(clientId).gain.gain.value = clamp(volume);
     if (this.#mixer) {
       this.#mixer.port.postMessage({ id: clientId, volume: clamp(volume) });
       return;
@@ -127,6 +173,13 @@ export class PlaybackEngine {
   }
 
   removeMember(clientId: number): void {
+    this.#streams.get(clientId)?.disconnect();
+    this.#streams.delete(clientId);
+    const element = this.#nativeElements.get(clientId);
+    if (element) { element.pause(); element.srcObject = null; element.remove(); }
+    this.#nativeElements.delete(clientId);
+    this.#analysers.get(clientId)?.disconnect();
+    this.#analysers.delete(clientId);
     this.#mixer?.port.postMessage({ remove: clientId });
     const member = this.#members.get(clientId);
     if (!member) return;
@@ -168,7 +221,7 @@ export class PlaybackEngine {
     if (now - this.#prunedAt < 5_000) return;
     this.#prunedAt = now;
     for (const [clientId, member] of this.#members) {
-      if (now - member.lastAt > IDLE_EVICT_MS) this.removeMember(clientId);
+      if (!this.#streams.has(clientId) && now - member.lastAt > IDLE_EVICT_MS) this.removeMember(clientId);
     }
   }
 }
